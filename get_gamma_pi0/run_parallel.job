@@ -1,0 +1,16 @@
+Executable      = run_parallel.csh
+Universe        = vanilla
+Priority        = +20
+Input           = /dev/null
+GetEnv          = True
+Log             = /phenix/plhf/tongzhouguo/log3/log_$(Process).log
+Output          = /phenix/plhf/tongzhouguo/log3/out_$(Process).out
+Error           = /phenix/plhf/tongzhouguo/log3/err_$(Process).err
+Initialdir      = $(PWD)
++Experiment     = "PHENIX"
++Job_Type       = "cas"
+Notification    = Error
+
+Arguments       = $(Process)
+
+Queue 1352

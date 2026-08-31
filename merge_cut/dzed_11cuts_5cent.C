@@ -13,8 +13,10 @@
 #include <TROOT.h>
 #include <TSystem.h>
 #include <TMath.h>
+#include <TFitResultPtr.h>
 #include <fstream>
 #include <cstdlib>
+#include <vector>
 
 using namespace std;
 
@@ -59,8 +61,13 @@ void read_ptbin(){
   fin_ptbin.close();
 }
 
-const double NORM_LO = 0.2, NORM_HI = 0.35;
-const double NORM0_LO_pi0 = 0.2, NORM0_HI_pi0 = 0.43;
+// User-selectable pi0 mixed-event normalization windows.  The option is
+// exposed by the entry function; keep the four choices here in one place.
+const int NORM_WINDOW_COUNT = 4;
+const double NORM_PI0_LO[NORM_WINDOW_COUNT] = {0.20, 0.20, 0.22, 0.25};
+const double NORM_PI0_HI[NORM_WINDOW_COUNT] = {0.35, 0.40, 0.43, 0.43};
+const double RESIDUAL_FIT_LO = 0.09;
+const double RESIDUAL_FIT_HI = 0.40;
 const double MASS_LO = 0.01, MASS_HI = 0.15;
 const double MASS_PI0_LO_new = 0.09, MASS_PI0_HI_new = 0.18;
 
@@ -402,14 +409,23 @@ void slice_pt_pi0(int icent, int icut){
   }
 }
 
-void scale_bkg_pi0(int icent){
+void scale_bkg_pi0(int icent, int norm_window_option){
+  if(norm_window_option < 1 || norm_window_option > NORM_WINDOW_COUNT){
+    cout << "Bad normalization-window option " << norm_window_option
+         << "; choose 1--" << NORM_WINDOW_COUNT << endl;
+    exit(1);
+  }
+  const double norm_lo = NORM_PI0_LO[norm_window_option - 1];
+  const double norm_hi = NORM_PI0_HI[norm_window_option - 1];
+  cout << "Using pi0 BG normalization window " << norm_window_option
+       << ": " << norm_lo << " < m_eeg < " << norm_hi << " GeV" << endl;
   double s = -999.;
   double bin_width = 0.0;
   int normbin_lo, normbin_hi;
   for(int ipt = 0; ipt < ptbin; ++ipt){
     bin_width = h1d_frg[icent][ipt]->GetBinWidth(1);
-    normbin_lo = h1d_frg[icent][ipt]->FindBin(NORM0_LO_pi0 + 0.01 * bin_width);
-    normbin_hi = h1d_frg[icent][ipt]->FindBin(NORM0_HI_pi0 - 0.01 * bin_width);
+    normbin_lo = h1d_frg[icent][ipt]->FindBin(norm_lo + 0.01 * bin_width);
+    normbin_hi = h1d_frg[icent][ipt]->FindBin(norm_hi - 0.01 * bin_width);
     if(h1d_bkg[icent][ipt]->Integral(normbin_lo, normbin_hi) == 0) s = 0;
     else s = h1d_frg[icent][ipt]->Integral(normbin_lo, normbin_hi) / h1d_bkg[icent][ipt]->Integral(normbin_lo, normbin_hi);
     h1d_bkg[icent][ipt]->Scale(s);
@@ -430,14 +446,21 @@ void frg_to_bkg_ratio(int icent, int icut){
         frg_bkg_ratio[icent][ipt]->SetBinError(ibin, ratio * sqrt(pow(frg_err / frg_content, 2.0) + pow(bkg_err / bkg_content, 2.0)));
       }
       else{
+        // This is not a measured ratio.  Keep the display histogram empty;
+        // the fit below is made with a TGraphErrors containing valid bins only.
         frg_bkg_ratio[icent][ipt]->SetBinContent(ibin, 0);
-        frg_bkg_ratio[icent][ipt]->SetBinError(ibin, 1);
+        frg_bkg_ratio[icent][ipt]->SetBinError(ibin, 0);
       }
     }
   }
 }
 
-void draw_plots_pi0(int icent, int icut, const char* cut_name){
+void draw_plots_pi0(int icent, int icut, const char* cut_name, int residual_fit_order){
+  if(residual_fit_order != 1 && residual_fit_order != 2){
+    cout << "Bad residual-fit order " << residual_fit_order
+         << "; choose 1 (linear) or 2 (quadratic)" << endl;
+    exit(1);
+  }
   gStyle->SetOptStat(0);
   TCanvas* cc = new TCanvas(Form("cc_pi0_cent%d_icut%d", icent, icut), "cc", 600, 600);
   float min = 0, max = 1, diff = 0;
@@ -495,12 +518,41 @@ void draw_plots_pi0(int icent, int icut, const char* cut_name){
     frg_bkg_ratio[icent][ipt]->GetXaxis()->SetRangeUser(0.04, 0.4);
     h1d_fit_ratio[icent][ipt] = (TH1F*)frg_bkg_ratio[icent][ipt]->Clone(Form("h1d_fit_ratio_%d_%d_icut%d", icent, ipt, icut));
 
-    TF1* fit_ratio = new TF1(Form("fit_ratio_cent%d_pt%d_icut%d", icent, ipt, icut), fline1_pi0, 0.06, 0.3, 2);
-    reject = kTRUE;
-    for(int iter = 0; iter < 5; ++iter){
-      h1d_fit_ratio[icent][ipt]->Fit(fit_ratio, " ", "R", 0.09, 0.4);
+    // Fit only bins in which both FG and scaled BG are positive.  Artificial
+    // ratio=0 points must not constrain the residual-background model.
+    TGraphErrors* ratio_fit_points = new TGraphErrors();
+    ratio_fit_points->SetName(Form("ratio_fit_points_cent%d_pt%d_icut%d", icent, ipt, icut));
+    int valid_sideband_points = 0;
+    for(int ibin = 1; ibin <= frg_bkg_ratio[icent][ipt]->GetNbinsX(); ++ibin){
+      const double mass = frg_bkg_ratio[icent][ipt]->GetBinCenter(ibin);
+      const double frg_content = h1d_frg[icent][ipt]->GetBinContent(ibin);
+      const double bkg_content = h1d_bkg[icent][ipt]->GetBinContent(ibin);
+      const double ratio_error = frg_bkg_ratio[icent][ipt]->GetBinError(ibin);
+      if(mass < RESIDUAL_FIT_LO || mass > RESIDUAL_FIT_HI) continue;
+      if(frg_content <= 0 || bkg_content <= 0 || ratio_error <= 0) continue;
+      const int point = ratio_fit_points->GetN();
+      ratio_fit_points->SetPoint(point, mass, frg_bkg_ratio[icent][ipt]->GetBinContent(ibin));
+      ratio_fit_points->SetPointError(point, 0.0, ratio_error);
+      if(!((mass >= peak_lo1 && mass < peak_hi1) ||
+           (mass >= peak_lo2 && mass < peak_hi2))) ++valid_sideband_points;
     }
+
+    const int npar = residual_fit_order + 1;
+    TF1* fit_ratio = new TF1(Form("fit_ratio_cent%d_pt%d_icut%d", icent, ipt, icut),
+                             residual_fit_order == 1 ? fline1_pi0 : fline2_pi0,
+                             RESIDUAL_FIT_LO, RESIDUAL_FIT_HI, npar);
+    reject = kTRUE;
+    TFitResultPtr fit_result = ratio_fit_points->Fit(fit_ratio, "QRS");
     reject = kFALSE;
+    const bool fit_ok = fit_result.Get() && int(fit_result) == 0 && fit_result->IsValid()
+                        && fit_result->CovMatrixStatus() >= 2
+                        && valid_sideband_points > npar;
+    if(!fit_ok){
+      cout << "Residual-ratio fit failed: icent=" << icent << ", ipt=" << ipt
+           << ", icut=" << icut << ", order=" << residual_fit_order
+           << ", valid sideband points=" << valid_sideband_points
+           << ", status=" << int(fit_result) << endl;
+    }
 
     max = 1.1;
     min = 0.0;
@@ -511,17 +563,23 @@ void draw_plots_pi0(int icent, int icut, const char* cut_name){
     frg_bkg_ratio[icent][ipt]->SetMarkerColor(kBlue);
     frg_bkg_ratio[icent][ipt]->SetLineColor(kBlue);
     frg_bkg_ratio[icent][ipt]->SetMarkerSize(0.3);
-    frg_bkg_ratio[icent][ipt]->Draw("same");
-    fit_ratio->SetLineStyle(2);
-    fit_ratio->SetLineWidth(1);
-    fit_ratio->SetLineColor(kRed);
-    fit_ratio->Draw("same");
+    ratio_fit_points->SetMarkerColor(kBlue);
+    ratio_fit_points->SetLineColor(kBlue);
+    ratio_fit_points->SetMarkerStyle(20);
+    ratio_fit_points->SetMarkerSize(0.5);
+    ratio_fit_points->Draw("P SAME");
+    if(fit_ok){
+      fit_ratio->SetLineStyle(2);
+      fit_ratio->SetLineWidth(1);
+      fit_ratio->SetLineColor(kRed);
+      fit_ratio->Draw("same");
+    }
     TLegend* leg_ratio = new TLegend(0.66, 0.75, 0.92, 0.88);
     leg_ratio->SetBorderSize(0);
     leg_ratio->SetTextSize(0.03);
     leg_ratio->SetFillStyle(0);
-    leg_ratio->AddEntry(frg_bkg_ratio[icent][ipt], "frg/scaled bkg", "l");
-    leg_ratio->AddEntry(fit_ratio, "ratio fit", "l");
+    leg_ratio->AddEntry(ratio_fit_points, "frg/scaled bkg", "p");
+    if(fit_ok) leg_ratio->AddEntry(fit_ratio, Form("order-%d ratio fit", residual_fit_order), "l");
     leg_ratio->Draw("same");
     TLatex* tl_ratio = new TLatex();
     tl_ratio->SetTextAlign(11);
@@ -531,25 +589,51 @@ void draw_plots_pi0(int icent, int icut, const char* cut_name){
     tl_ratio->DrawLatexNDC(0.2, 0.76, "FG/scaled_BG ratio and the fit");
     cc->Print(Form("./plot_%s/frg_bkg_ratio_%d_%d_icut%d.pdf", cut_name, icent, ipt, icut));
 
+    if(!fit_ok){
+      nincl_pi0[icent][ipt] = 0.0;
+      nincl_pi0_err[icent][ipt] = 0.0;
+      delete ratio_fit_points;
+      delete fit_ratio;
+      delete htemp;
+      delete leg_ratio;
+      delete tl_ratio;
+      continue;
+    }
+
     double bin_width = h1d_frg[icent][ipt]->GetBinWidth(1);
     int pi0bin_lo = h1d_frg[icent][ipt]->FindBin(get_mass_pi0_lo(icut) + 0.01 * bin_width);
     int pi0bin_hi = h1d_frg[icent][ipt]->FindBin(get_mass_pi0_hi(icut) - 0.01 * bin_width);
     double frg = 0.0;
     double bkg = 0.0;
     double frg_err = 0.0;
-    double bkg_err = 0.0;
+    double corrected_bkg_err2 = 0.0;
     double residual = 0.0;
+    std::vector<double> fit_gradient(npar, 0.0);
     for(int ibin = pi0bin_lo; ibin < pi0bin_hi + 1; ++ibin){
+      const double mass = h1d_signal[icent][ipt]->GetBinCenter(ibin);
+      const double ratio_correction = fit_ratio->Eval(mass);
+      const double bin_bkg = h1d_bkg[icent][ipt]->GetBinContent(ibin);
       frg += h1d_frg[icent][ipt]->GetBinContent(ibin);
       frg_err += pow(h1d_frg[icent][ipt]->GetBinError(ibin), 2.0);
-      bkg += h1d_bkg[icent][ipt]->GetBinContent(ibin);
-      bkg_err += pow(h1d_bkg[icent][ipt]->GetBinError(ibin), 2.0);
-      residual += (fit_ratio->Eval(h1d_signal[icent][ipt]->GetBinCenter(ibin)) - 1.0) * h1d_bkg[icent][ipt]->GetBinContent(ibin);
+      bkg += bin_bkg;
+      corrected_bkg_err2 += pow(ratio_correction * h1d_bkg[icent][ipt]->GetBinError(ibin), 2.0);
+      residual += (ratio_correction - 1.0) * bin_bkg;
+      double mass_power = 1.0;
+      for(int ipar = 0; ipar < npar; ++ipar){
+        fit_gradient[ipar] += bin_bkg * mass_power;
+        mass_power *= mass;
+      }
     }
     frg_err = sqrt(frg_err);
-    bkg_err = sqrt(bkg_err);
+    double fit_variance = 0.0;
+    for(int ipar = 0; ipar < npar; ++ipar){
+      for(int jpar = 0; jpar < npar; ++jpar){
+        fit_variance += fit_gradient[ipar] * fit_result->CovMatrix(ipar, jpar) * fit_gradient[jpar];
+      }
+    }
+    if(fit_variance < 0.0) fit_variance = 0.0;
     nincl_pi0[icent][ipt] = frg - bkg - residual;
-    nincl_pi0_err[icent][ipt] = sqrt(frg_err * frg_err + bkg_err * bkg_err);
+    nincl_pi0_err[icent][ipt] = sqrt(frg_err * frg_err + corrected_bkg_err2 + fit_variance);
     nincl_pi0[icent][ipt] = nincl_pi0[icent][ipt] / pt_diff[ipt];
     nincl_pi0_err[icent][ipt] = nincl_pi0_err[icent][ipt] / pt_diff[ipt];
 
@@ -594,6 +678,8 @@ void draw_plots_pi0(int icent, int icut, const char* cut_name){
     delete leg_ratio;
     delete tl_ratio;
     delete tl_counts;
+    delete ratio_fit_points;
+    delete fit_ratio;
   }
 
   h1d_raw_pi0[icent] = new TH1F(Form("h1d_raw_pi0_%d_icut%d", icent, icut), " ", 400, 0.0, 40.0);
@@ -680,7 +766,8 @@ void ratio(int icut, const char* cut_name, TFile* fout){
   delete cc;
 }
 
-void dzed_11cuts_4cent(const char* inFile = "first_TTree.root", const char* cut_name = "dzed"){
+void dzed_11cuts_4cent(const char* inFile = "first_TTree.root", const char* cut_name = "dzed",
+                       int residual_fit_order = 1, int norm_window_option = 1){
   read_ptbin();
   gSystem->mkdir(Form("ee_%s", cut_name), kTRUE);
   gSystem->mkdir(Form("plot_%s", cut_name), kTRUE);
@@ -704,9 +791,9 @@ void dzed_11cuts_4cent(const char* inFile = "first_TTree.root", const char* cut_
     for(int icent = 0; icent < centbin; icent++){
       read_pi0_hist(fin, input_icut, icent, cut_name);
       slice_pt_pi0(icent, icut);
-      scale_bkg_pi0(icent);
+      scale_bkg_pi0(icent, norm_window_option);
       frg_to_bkg_ratio(icent, icut);
-      draw_plots_pi0(icent, icut, cut_name);
+      draw_plots_pi0(icent, icut, cut_name, residual_fit_order);
     }
 
     ratio(icut, cut_name, fout_ratio);
@@ -725,10 +812,17 @@ void dzed_11cuts_4cent(const char* inFile = "first_TTree.root", const char* cut_
 }
 
 
-void dzed_11cuts_5cent(const char* inFile = "first_TTree.root", const char* cut_name = "dzed"){
-  dzed_11cuts_4cent(inFile, cut_name);
+// ROOT usage example:
+//   .x dzed_11cuts_5cent.C("first_TTree.root", "dzed", 2, 1)
+// residual_fit_order: 1 = linear, 2 = quadratic.
+// norm_window_option:  1 = [0.20,0.35], 2 = [0.20,0.40],
+//                      3 = [0.22,0.43], 4 = [0.25,0.43] GeV.
+void dzed_11cuts_5cent(const char* inFile = "first_TTree.root", const char* cut_name = "dzed",
+                       int residual_fit_order = 1, int norm_window_option = 1){
+  dzed_11cuts_4cent(inFile, cut_name, residual_fit_order, norm_window_option);
 }
 
-void dzed(const char* inFile = "first_TTree.root", const char* cut_name = "dzed"){
-  dzed_11cuts_4cent(inFile, cut_name);
+void dzed(const char* inFile = "first_TTree.root", const char* cut_name = "dzed",
+          int residual_fit_order = 1, int norm_window_option = 1){
+  dzed_11cuts_4cent(inFile, cut_name, residual_fit_order, norm_window_option);
 }
